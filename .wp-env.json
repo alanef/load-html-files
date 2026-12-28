@@ -21,5 +21,8 @@
     "tests": {
       "mysqlPort": 62721
     }
+  },
+  "lifecycleScripts": {
+    "afterStart": "bin/wp-env-rootless-acl.sh"
   }
 }

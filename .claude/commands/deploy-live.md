@@ -30,12 +30,25 @@ All must hold, otherwise stop:
 
 - On `master` and level with `origin/master`
   (`git -C $P rev-parse HEAD` = `git -C $P rev-parse origin/master`).
+- The last release is in this one: when `$PREV` is set,
+  `git -C $P merge-base --is-ancestor $PREV HEAD` exits 0. Otherwise the release branch never
+  had `$PREV` merged back and this release would ship without its fixes; stop.
 - No tracked changes: `git -C $P status --porcelain --untracked-files=no` is empty.
 - Version agreement everywhere, no prerelease suffix, changelog heading in place:
   `$P/scripts/release/bump-version.sh --check $V` exits 0.
 - Tag absent locally and on origin, in either style (release.yml fires on both):
   `git -C $P tag -l "$V" "v$V"` and
   `GIT_TERMINAL_PROMPT=0 git -C $P ls-remote --tags origin "refs/tags/$V" "refs/tags/v$V"` are empty.
+- Tested on the current WordPress release (Alan, 8 Dec 2026): `$P/scripts/release/check-wp-version.sh --readme-only`
+  exits 0 (readme `Tested up to` = its major.minor), and `TESTS_PASSED.md` has a
+  `| WordPress version | tests site X; current WordPress release X; ...` row whose tests site is
+  that release (older rows say `live X`, which means the same). It is WordPress's latest public
+  release, not the version on our own site: for an own-site plugin, read that from the site.
+  `tests site not checked` is accepted only when PHPUnit was SKIPPED (CI's fresh wp-env installs
+  the current release), or when the same row's `integration suite` is the current major.minor: an
+  install-wp-tests.sh suite loads its own WordPress copy, so that value is the version the tests
+  actually ran on, even with wp-env stopped.
+  A plugin with its own marker script must add that row by calling `check-wp-version.sh`.
 - `$P/.sdlc/releases/$V/RELEASE_NOTES.md` exists (from `/tk-release $V`).
 - `$P/.sdlc/releases/$V/TESTS_PASSED.md` exists, and its commit
   `C=$(grep -oP '^\*\*Commit:\*\* \K[0-9a-f]+' $P/.sdlc/releases/$V/TESTS_PASSED.md)`
@@ -44,6 +57,26 @@ All must hold, otherwise stop:
   (`git -C $P diff --quiet $C HEAD -- load-html-files/ ':!load-html-files/changelog.txt'`).
   Otherwise re-run `$P/scripts/release/run-tests-and-mark.sh $V`. If the marker shows
   PHPUnit `SKIPPED`, say so to the user when asking for confirmation.
+- **Surface gate** (Alan: every rendering surface, admin and anonymous, low and high PHP,
+  before any release). Applies when the plugin has a surface runner
+  (`$P/tests/surfaces/surface-gate.sh` exists); otherwise note "no surface runner" and go on.
+  `$P/.sdlc/releases/$V/SURFACES_PASSED.md` (written by `surface-gate.sh <conf> --release $V`)
+  must have a passing row on PHP 7.x and one on PHP 8.x, each from a commit that is an
+  ancestor of HEAD with only version strings changed in plugin code since (as for the alpha
+  sign-off, so a run on the alpha counts). This must print `7 8`:
+
+  ```bash
+  S=$P/.sdlc/releases/$V/SURFACES_PASSED.md
+  [ -f $S ] && awk -F' *\\| *' '/^\| [0-9]{4}-/{print $3, $4}' $S | while read c php; do
+    git -C $P merge-base --is-ancestor $c HEAD 2>/dev/null || continue
+    git -C $P diff -U0 $c HEAD -- load-html-files/ ':!load-html-files/changelog.txt' ':!load-html-files/readme.txt' \
+      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' | grep -vE "Version:|_VERSION|'version'|\"version\"" \
+      | grep -vE '^[+-]#: |^[+-]"POT-Creation-Date: ' | grep -q . || echo ${php%%.*}
+  done | sort -u | xargs
+  ```
+
+  Anything else: **stop**, say `NO SURFACE GATE PASS for $V` on its own line and which PHP is
+  missing, and re-run the gate on HEAD with `--release $V`. There is no override.
 - `$P/.sdlc/releases/$V/DEPENDENCY_AUDIT.md` exists (from `scripts/release/check-dependencies.sh`).
 - **KB changelog page.** If `$KB` is empty the plugin has no KB changelog page; note
   "no KB changelog page" and go on. If `$KB` is set, `$P/.env.wordpress` must exist and set
@@ -85,7 +118,8 @@ retry or force; tell the user.
 
 ```bash
 gh run list -R alanef/load-html-files --workflow release.yml --limit 5 --json databaseId,headBranch,status
-gh run watch <id> -R alanef/load-html-files --exit-status     # the run whose headBranch is $TAG
+until [ "$(gh run view <id> -R alanef/load-html-files --json status -q .status)" = completed ]; do sleep 30; done
+gh run view <id> -R alanef/load-html-files --json conclusion,jobs -q '.conclusion, (.jobs[] | "\(.name): \(.conclusion)")'   # the run whose headBranch is $TAG; must be success
 ```
 
 Run the watch in the background and wait for completion. Every job must succeed. On
@@ -176,7 +210,11 @@ Always end with these, explicitly:
 
 - **Confirm the release on wordpress.org.** Release confirmation holds `$V` until a
   committer approves it from the confirmation email or the plugin's release confirmation
-  page. Until then the directory still serves `$PREV`.
+  page. Until then the directory still serves `$PREV`. After the confirmation, wordpress.org
+  holds the release for about 6 hours while it scans for supply-chain attacks: the info API
+  and download show `$V` at once, but sites are not offered the update until the hold ends.
+  Tell the user "live to free sites about 6 hours after your confirm". A lag under about 8
+  hours is not a fault: don't report it as one or contact wordpress.org about it.
 - Any server side follow-ups recorded in the release notes.
 
 Then report: tag, release.yml run, what was confirmed, changelog result, YouTrack updates. Put any `CHANGELOG PAGE NOT UPDATED` line on its own, first.
