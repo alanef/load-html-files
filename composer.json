@@ -20,7 +20,9 @@
   "require-dev": {
     "squizlabs/php_codesniffer": "3.*",
     "wp-coding-standards/wpcs": ">=2.3.0",
-    "phpcompatibility/phpcompatibility-wp": "*",
+    "phpcompatibility/phpcompatibility-wp": "^3.0@alpha",
+    "phpcompatibility/php-compatibility": "^10.0@alpha",
+    "phpcompatibility/phpcompatibility-paragonie": "^2.0@alpha",
     "phpunit/phpunit": "^9.5",
     "yoast/phpunit-polyfills": "^1.1",
     "phpstan/phpstan": "*"
@@ -44,6 +46,7 @@
     "compat:8.1": "phpcs load-html-files -s --standard=PHPCompatibilityWP --ignore=*/vendor/* --extensions=php --runtime-set testVersion 8.1",
     "compat:8.0": "phpcs load-html-files -s --standard=PHPCompatibilityWP --ignore=*/vendor/* --extensions=php --runtime-set testVersion 8.0",
     "compat:7.4": "phpcs load-html-files -s --standard=PHPCompatibilityWP --ignore=*/vendor/* --extensions=php --runtime-set testVersion 7.4",
+    "compat:vendor": "d=$(ls -d load-html-files/vendor load-html-files/includes/vendor 2>/dev/null || true); [ -z \"$d\" ] && echo \"No bundled vendor directory\" || phpcs $d -s --standard=PHPCompatibilityWP --extensions=php --runtime-set testVersion 7.4-",
     "check": [
       "@compat:8.4",
       "@compat:8.3",

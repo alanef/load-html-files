@@ -95,6 +95,9 @@ else
 	rows+=("| Plugin Check | not run locally (no plugin-check script); CI runs it on the built zip |")
 fi
 
+# Tested on the live WordPress, readme "Tested up to" included (check-wp-version.sh).
+if [ "$WP_ENV_UP" = 1 ]; then wpv_args=(); else wpv_args=(--readme-only); fi
+if wp_row=$("$ROOT/scripts/release/check-wp-version.sh" ${wpv_args[@]+"${wpv_args[@]}"}); then rows+=("$wp_row"); else rows+=("$wp_row"); ok=1; fi
 if [ "$WP_ENV_UP" = 1 ]; then
 	gate "PHPUnit (npm test)" npm test || ok=1
 else

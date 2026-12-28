@@ -20,6 +20,7 @@ node_modules/
 !.env.example
 *.log
 __pycache__/
+.pro-plugins/
 # repository specific
 vendor/
 src/vendor/
