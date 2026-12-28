@@ -1,0 +1,215 @@
+# Managed by wordpress-plugin-boilerplate/tooling - fix there first, then run bin/sync-tooling.sh
+name: Plugin Check
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+  pull_request:
+    branches:
+      - master
+      - develop
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  PLUGIN_DIR: load-html-files
+  PLUGIN_FILE: load-html-files/load-html-files.php
+  VERSION_CONSTANT: "LOAD_HTML_FILES_PLUGIN_VERSION"
+
+jobs:
+  checks:
+    name: PHPCS, version consistency and Plugin Check
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Get required PHP version
+        id: php_version
+        run: |
+          PHP_VERSION=$(grep -m1 "Requires PHP:" "$PLUGIN_FILE" | sed -E 's/.*Requires PHP:[[:space:]]*//' | tr -d ' \r')
+          PHP_VERSION=${PHP_VERSION:-7.4}
+          # The dev tooling (PHPUnit 9, PHPCS 3) needs PHP 7.4+, whatever the plugin itself supports.
+          if [ "$(printf '%s\n' "$PHP_VERSION" 7.4 | sort -V | head -1)" != "7.4" ]; then PHP_VERSION=7.4; fi
+          echo "PHP_VERSION=$PHP_VERSION" >> $GITHUB_OUTPUT
+          echo "Using PHP $PHP_VERSION"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ steps.php_version.outputs.PHP_VERSION }}
+          coverage: none
+          tools: composer, wp-cli:2.12.0
+
+      - name: Ensure WP-CLI
+        # setup-php intermittently reports "Could not setup wp-cli" and carries on, so the
+        # build later dies with "wp: command not found". Fetch the phar directly, with
+        # retries, whenever setup-php did not provide it.
+        # Pinned to 2.12.0: dist-archive-command v3.1.0 requires wp-cli ^2, and WP-CLI 3.0.0
+        # (1 Dec 2026) makes its install fail. Moving to v3 + dist-archive v3.2.x is its own change.
+        run: |
+          if command -v wp > /dev/null && wp --version | grep -q '^WP-CLI 2\.'; then wp --version; exit 0; fi
+          echo "::warning::setup-php did not install WP-CLI 2.12.0 - downloading it directly"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/wp-cli.phar \
+            https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar
+          php /tmp/wp-cli.phar --version
+          sudo install -m 0755 /tmp/wp-cli.phar /usr/local/bin/wp
+          wp --version
+
+      - name: Validate composer.json and composer.lock
+        run: composer validate --strict
+
+      - name: Cache Composer packages
+        uses: actions/cache@v6
+        with:
+          path: vendor
+          key: ${{ runner.os }}-php-${{ hashFiles('**/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-php-
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress
+
+      - name: Run phpcs checks
+        run: composer run-script check
+
+      - name: Verify version consistency
+        run: |
+          PLUGIN_VERSION=$(grep -m1 -E "^[[:space:]]*\*?[[:space:]]*Version:" "$PLUGIN_FILE" | sed -E 's/.*Version:[[:space:]]*//' | tr -d ' \r')
+          README_VERSION=$(grep -m1 "Stable tag:" "$PLUGIN_DIR/readme.txt" | sed -E 's/.*Stable tag:[[:space:]]*//' | tr -d ' \r')
+
+          echo "Plugin header version: $PLUGIN_VERSION"
+          echo "Readme stable tag:     $README_VERSION"
+
+          if [ "$PLUGIN_VERSION" != "$README_VERSION" ]; then
+            echo "::error::Version mismatch between plugin header ($PLUGIN_VERSION) and readme.txt ($README_VERSION)"
+            exit 1
+          fi
+
+          if [ -n "$VERSION_CONSTANT" ]; then
+            CONSTANT_VERSION=$(grep -m1 -E "define[[:space:]]*\([[:space:]]*['\"]$VERSION_CONSTANT['\"]" "$PLUGIN_FILE" | sed -E "s/.*['\"]$VERSION_CONSTANT['\"][[:space:]]*,[[:space:]]*['\"]([^'\"]+)['\"].*/\1/")
+            echo "Version constant:      $CONSTANT_VERSION"
+            if [ "$PLUGIN_VERSION" != "$CONSTANT_VERSION" ]; then
+              echo "::error::Version mismatch between plugin header ($PLUGIN_VERSION) and $VERSION_CONSTANT ($CONSTANT_VERSION)"
+              exit 1
+            fi
+          fi
+          echo "All version numbers match: $PLUGIN_VERSION"
+
+      - name: Install WP-CLI dist-archive command
+        env:
+          # WP-CLI bundles Composer 2.2, whose github-oauth validation rejects
+          # the runner's GITHUB_TOKEN format ("contains invalid characters").
+          # setup-php persists that token in auth.json, so strip the persisted
+          # github-oauth from every composer home (default + wp-cli's own).
+          # Installing anonymously instead is flaky: shared runner IPs exhaust
+          # GitHub's unauthenticated API limit ("Could not authenticate against
+          # github.com"). So hand the same token back as http-basic, which
+          # Composer 2.2 accepts without the format check.
+          GITHUB_TOKEN: ""
+          COMPOSER_AUTH: '{"http-basic":{"github.com":{"username":"x-access-token","password":"${{ github.token }}"}}}'
+        run: |
+          composer config --global --unset github-oauth.github.com 2>/dev/null || true
+          rm -f "$HOME/.composer/auth.json" \
+                "$HOME/.config/composer/auth.json" \
+                "$HOME/.wp-cli/packages/auth.json" 2>/dev/null || true
+          # wp-cli fetches the package from github.com with a fixed 10 s timeout, which
+          # shared runners sometimes miss (cURL error 28). Retry with a growing delay.
+          for i in 1 2 3 4; do
+            wp package install wp-cli/dist-archive-command:v3.1.0 && exit 0
+            echo "::warning::dist-archive install failed (attempt $i), retrying"
+            sleep $((i * 15))
+          done
+          exit 1
+
+      - name: Build plugin
+        env:
+          # The dist-archive step deleted every auth.json, so composer here would run
+          # anonymously. A rate-limited runner then falls back to an SSH clone of vcs
+          # repositories (alanef/wp_autoloader) and fails with "Permission denied
+          # (publickey)". Same http-basic token as the dist-archive step.
+          COMPOSER_AUTH: '{"http-basic":{"github.com":{"username":"x-access-token","password":"${{ github.token }}"}}}'
+        run: |
+          composer run-script build
+          mkdir tmp-build
+          unzip -q "zipped/$PLUGIN_DIR-free.zip" -d tmp-build
+
+      - name: List shipped files
+        run: unzip -l "zipped/$PLUGIN_DIR-free.zip"
+
+      - name: Drop any local wp-env override
+        # A committed .wp-env.override.json makes wp-env mount the source directory
+        # over the action's build-dir mapping, so Plugin Check would inspect the
+        # repository (with .distignore etc.) instead of the built zip.
+        run: rm -f .wp-env.override.json
+
+      - name: Run plugin check
+        uses: wordpress/plugin-check-action@v1
+        with:
+          build-dir: './tmp-build/${{ env.PLUGIN_DIR }}'
+          # plugin_updater is excluded only for GitHub-only plugins, which update from GitHub releases.
+          exclude-checks: ''
+
+  tests:
+    name: PHPUnit (wp-env)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Get required PHP version
+        id: php_version
+        run: |
+          PHP_VERSION=$(grep -m1 "Requires PHP:" "$PLUGIN_FILE" | sed -E 's/.*Requires PHP:[[:space:]]*//' | tr -d ' \r')
+          PHP_VERSION=${PHP_VERSION:-7.4}
+          # The dev tooling (PHPUnit 9, PHPCS 3) needs PHP 7.4+, whatever the plugin itself supports.
+          if [ "$(printf '%s\n' "$PHP_VERSION" 7.4 | sort -V | head -1)" != "7.4" ]; then PHP_VERSION=7.4; fi
+          echo "PHP_VERSION=$PHP_VERSION" >> $GITHUB_OUTPUT
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ steps.php_version.outputs.PHP_VERSION }}
+          coverage: none
+          tools: composer
+
+      - name: Install composer dependencies
+        run: composer install --prefer-dist --no-progress
+
+      - name: Install plugin dependencies
+        run: |
+          if [ -f "$PLUGIN_DIR/composer.json" ]; then
+            composer install -d "$PLUGIN_DIR" --no-dev --prefer-dist --no-progress
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Start wp-env
+        # wp-env start flakes intermittently in CI on container and network
+        # timing. Retry, stopping between attempts so a half-started
+        # environment does not poison the next try.
+        run: |
+          started=0
+          for i in 1 2 3; do
+            if npx wp-env start; then started=1; break; fi
+            echo "wp-env start attempt $i failed; retrying..."
+            npx wp-env stop >/dev/null 2>&1 || true
+            sleep 5
+          done
+          [ "$started" = "1" ] || { echo "::error::wp-env failed to start after 3 attempts"; exit 1; }
+
+      - name: Run tests
+        run: npm test

@@ -1,0 +1,221 @@
+# Managed by wordpress-plugin-boilerplate/tooling - fix there first, then run bin/sync-tooling.sh
+name: Build Release
+
+on:
+  push:
+    tags:
+      # Two-part patterns too: bump-version.sh accepts X.Y where a plugin already uses it, and
+      # a tag no pattern matches starts nothing, silently (CSCF 4.13, 27 Nov 2026). '*.*' also
+      # matches X.Y.Z; the tag/version guard below rejects anything that isn't the version.
+      - 'v*.*.*'
+      - '*.*.*'
+      - 'v*.*'
+      - '*.*'
+
+permissions:
+  contents: write
+
+env:
+  PLUGIN_DIR: load-html-files
+  PLUGIN_FILE: load-html-files/load-html-files.php
+  SVN_SLUG: load-html-files
+
+jobs:
+  run-checks:
+    uses: ./.github/workflows/checks.yml
+
+  build-release:
+    needs: run-checks
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Where a release goes is a property of the plugin, not of the workflow,
+      # so it is read from the plugin's own readme.txt and the same CI serves
+      # every repo. Omitting the header is the safe default: GitHub only,
+      # nothing published anywhere public by accident. A value that is present
+      # but unrecognised is a typo, not a choice, so it stops the release
+      # rather than silently falling back to that default.
+      - name: Resolve deploy targets
+        id: deploy
+        run: |
+          README="$PLUGIN_DIR/readme.txt"
+          TYPE=""
+          if [ -f "$README" ]; then
+            TYPE=$(grep -m1 -iE "^[[:space:]]*Type:" "$README" \
+              | sed -E 's/^[[:space:]]*[Tt][Yy][Pp][Ee]:[[:space:]]*//' \
+              | tr -d ' \r' | tr '[:upper:]' '[:lower:]')
+          fi
+          case "$TYPE" in
+            "")       WPORG=false; FREEMIUS=false; LABEL="GitHub only (no Type: header)" ;;
+            free)     WPORG=true;  FREEMIUS=false; LABEL="GitHub + WordPress.org" ;;
+            freemium) WPORG=true;  FREEMIUS=true;  LABEL="GitHub + WordPress.org + Freemius" ;;
+            premium)  WPORG=false; FREEMIUS=true;  LABEL="GitHub + Freemius" ;;
+            *)
+              echo "::error::Unrecognised \"Type: $TYPE\" in $README. Use free, freemium or premium, or omit the header entirely for GitHub-only."
+              exit 1
+              ;;
+          esac
+          echo "WPORG=$WPORG" >> $GITHUB_OUTPUT
+          echo "FREEMIUS=$FREEMIUS" >> $GITHUB_OUTPUT
+          echo "Type: ${TYPE:-(absent)}"
+          echo "Deploy targets: $LABEL"
+          echo "**Deploy targets:** $LABEL" >> $GITHUB_STEP_SUMMARY
+
+      - name: Get required PHP version
+        id: php_version
+        run: |
+          PHP_VERSION=$(grep -m1 "Requires PHP:" "$PLUGIN_FILE" | sed -E 's/.*Requires PHP:[[:space:]]*//' | tr -d ' \r')
+          PHP_VERSION=${PHP_VERSION:-7.4}
+          # The dev tooling (PHPUnit 9, PHPCS 3) needs PHP 7.4+, whatever the plugin itself supports.
+          if [ "$(printf '%s\n' "$PHP_VERSION" 7.4 | sort -V | head -1)" != "7.4" ]; then PHP_VERSION=7.4; fi
+          echo "PHP_VERSION=$PHP_VERSION" >> $GITHUB_OUTPUT
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ steps.php_version.outputs.PHP_VERSION }}
+          tools: composer:v2, wp-cli:2.12.0
+
+      - name: Ensure WP-CLI
+        # setup-php intermittently reports "Could not setup wp-cli" and carries on, so the
+        # build later dies with "wp: command not found". Fetch the phar directly, with
+        # retries, whenever setup-php did not provide it.
+        # Pinned to 2.12.0: dist-archive-command v3.1.0 requires wp-cli ^2, and WP-CLI 3.0.0
+        # (1 Dec 2026) makes its install fail. Moving to v3 + dist-archive v3.2.x is its own change.
+        run: |
+          if command -v wp > /dev/null && wp --version | grep -q '^WP-CLI 2\.'; then wp --version; exit 0; fi
+          echo "::warning::setup-php did not install WP-CLI 2.12.0 - downloading it directly"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/wp-cli.phar \
+            https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar
+          php /tmp/wp-cli.phar --version
+          sudo install -m 0755 /tmp/wp-cli.phar /usr/local/bin/wp
+          wp --version
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress
+
+      - name: Install WP-CLI dist-archive command
+        env:
+          # See checks.yml for why the token is handed back as http-basic.
+          GITHUB_TOKEN: ""
+          COMPOSER_AUTH: '{"http-basic":{"github.com":{"username":"x-access-token","password":"${{ github.token }}"}}}'
+        run: |
+          composer config --global --unset github-oauth.github.com 2>/dev/null || true
+          rm -f "$HOME/.composer/auth.json" \
+                "$HOME/.config/composer/auth.json" \
+                "$HOME/.wp-cli/packages/auth.json" 2>/dev/null || true
+          # wp-cli fetches the package from github.com with a fixed 10 s timeout, which
+          # shared runners sometimes miss (cURL error 28). Retry with a growing delay.
+          for i in 1 2 3 4; do
+            wp package install wp-cli/dist-archive-command:v3.1.0 && exit 0
+            echo "::warning::dist-archive install failed (attempt $i), retrying"
+            sleep $((i * 15))
+          done
+          exit 1
+
+      - name: Build plugin for release
+        env:
+          # The dist-archive step deleted every auth.json, so composer here would run
+          # anonymously. A rate-limited runner then falls back to an SSH clone of vcs
+          # repositories (alanef/wp_autoloader) and fails with "Permission denied
+          # (publickey)". Same http-basic token as the dist-archive step.
+          COMPOSER_AUTH: '{"http-basic":{"github.com":{"username":"x-access-token","password":"${{ github.token }}"}}}'
+        run: composer run-script build
+
+      - name: Get version
+        id: get_version
+        run: |
+          VERSION=$(grep -m1 -E "^[[:space:]]*\*?[[:space:]]*Version:" "$PLUGIN_FILE" | sed -E 's/.*Version:[[:space:]]*//' | tr -d ' \r')
+          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building version $VERSION"
+
+      - name: Name the release zip
+        run: cp "zipped/$PLUGIN_DIR-free.zip" "zipped/$PLUGIN_DIR-${{ steps.get_version.outputs.VERSION }}.zip"
+
+      - name: Verify tag matches plugin version
+        run: |
+          PLUGIN_VERSION=${{ steps.get_version.outputs.VERSION }}
+          TAG_VERSION=${GITHUB_REF#refs/tags/}
+          TAG_VERSION=${TAG_VERSION#v}
+          echo "Plugin version: $PLUGIN_VERSION"
+          echo "Git tag version: $TAG_VERSION"
+          if [ "$PLUGIN_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Version mismatch between plugin version ($PLUGIN_VERSION) and git tag ($TAG_VERSION)"
+            exit 1
+          fi
+          case "$PLUGIN_VERSION" in
+            *-*)
+              echo "::error::Refusing to release a pre-release version ($PLUGIN_VERSION)"
+              exit 1
+              ;;
+          esac
+          echo "Tag version matches plugin version: $PLUGIN_VERSION"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref }}
+          name: Release ${{ steps.get_version.outputs.VERSION }}
+          body: |
+            Release of Load HTML Files v${{ steps.get_version.outputs.VERSION }}
+
+            ## Changes
+            See the [change log](https://github.com/alanef/load-html-files/blob/master/load-html-files/changelog.txt) for details.
+
+            ## Installation
+            Download the attached zip file and upload to your WordPress site.
+          draft: false
+          prerelease: false
+          files: |
+            zipped/load-html-files-${{ steps.get_version.outputs.VERSION }}.zip
+
+      - name: Deploy to WordPress.org
+        if: steps.deploy.outputs.WPORG == 'true'
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          VERSION: ${{ steps.get_version.outputs.VERSION }}
+        run: |
+          if [ -z "$SVN_USERNAME" ] || [ -z "$SVN_PASSWORD" ]; then
+            echo "::error::SVN_USERNAME / SVN_PASSWORD secrets are not set - cannot deploy to WordPress.org"
+            exit 1
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q subversion
+
+          mkdir -p svn-tmp
+          cd svn-tmp
+          unzip -q "../zipped/$PLUGIN_DIR-free.zip"
+
+          svn checkout "https://plugins.svn.wordpress.org/$SVN_SLUG/" svn-repo --username "$SVN_USERNAME" --password "$SVN_PASSWORD" --no-auth-cache
+
+          if [ -d "svn-repo/tags/$VERSION" ]; then
+            echo "::error::Tag $VERSION already exists on WordPress.org SVN"
+            exit 1
+          fi
+
+          rsync -a --delete --exclude='.svn' "$PLUGIN_DIR/" svn-repo/trunk/
+
+          cd svn-repo/trunk
+          svn add --force * --auto-props --parents --depth infinity -q || true
+          svn status | grep '^!' | sed 's/^! *//' | xargs -r -I{} svn delete "{}" || true
+
+          cd ..
+
+          # wordpress.org listing assets (banners, icon, screenshots, Playground
+          # blueprint) live in .wordpress-org/ at project root and go to SVN
+          # assets/, beside trunk and tags, in the same commit. They are never
+          # in the plugin zip. README.md there is developer notes, not listing.
+          if [ -d "$GITHUB_WORKSPACE/.wordpress-org" ]; then
+            mkdir -p assets
+            rsync -a --delete --exclude='.svn' --exclude='README.md' "$GITHUB_WORKSPACE/.wordpress-org/" assets/
+            svn add --force assets --auto-props --parents --depth infinity -q || true
+            svn status assets | grep '^!' | sed 's/^! *//' | xargs -r -I{} svn delete "{}" || true
+          fi
+
+          svn cp trunk "tags/$VERSION"
+          svn commit -m "Release version $VERSION" --username "$SVN_USERNAME" --password "$SVN_PASSWORD" --no-auth-cache
+
+          echo "Successfully deployed $VERSION to WordPress.org"
